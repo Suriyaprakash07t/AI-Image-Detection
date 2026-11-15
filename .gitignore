@@ -1,0 +1,93 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+*.venv/
+
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.coverage
+.coverage.*
+htmlcov/
+
+# Jupyter notebooks
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Raw and processed datasets
+# Keep the directories themselves in git while ignoring their contents.
+data/raw/*
+!data/raw/.gitkeep
+
+data/processed/*
+!data/processed/.gitkeep
+
+datasets/raw/*
+!datasets/raw/.gitkeep
+
+datasets/processed/*
+!datasets/processed/.gitkeep
+
+# Common ML data artifacts
+*.csv
+*.tsv
+*.parquet
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.npz
+*.zip
+*.tar
+*.gz
+*.xz
+*.rar
+
+# Model weights and checkpoints
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.bin
+
+# Training outputs and logs
+runs/
+checkpoints/
+artifacts/
+output/
+logs/
+*.log
+wandb/
+mlruns/
+
+# Node / frontend artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/build/
+build/
+dist/
+.next/
+out/
+.cache/
+
+# VS Code settings
+.vscode/
+*.code-workspace
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
