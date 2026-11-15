@@ -1,0 +1,19 @@
+CIFAKE Dataset Inspection Report
+================================
+train/REAL: total=50000, valid=50000, corrupted=0
+train/FAKE: total=50000, valid=50000, corrupted=0
+test/REAL: total=10000, valid=10000, corrupted=0
+test/FAKE: total=10000, valid=10000, corrupted=0
+
+Overall Summary
+---------------
+Total images found: 120000
+Valid images: 120000
+Corrupted or unreadable images: 0
+Class distribution:
+  REAL: 60000
+  FAKE: 60000
+
+Image validation status:
+- All valid images were opened successfully and their dimensions were read.
+- Corrupted images are listed as unreadable and not used in the valid count.
