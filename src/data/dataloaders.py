@@ -1,144 +1,245 @@
+
 from __future__ import annotations
 
-import random
+import csv
 from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
 from torchvision import transforms
+from torchvision.transforms import InterpolationMode
 
-from src.data.cifake_dataset import CIFAKEDataset, class_distribution, find_image_files
+from src.data.cifake_dataset import (
+    CIFAKEDataset,
+    class_distribution,
+    get_label_from_path,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATASET_ROOT = PROJECT_ROOT / "data" / "raw" / "cifake"
+
+DATASET_ROOT = Path(
+    "/kaggle/input/cifake-real-and-ai-generated-synthetic-images"
+)
+
+MANIFEST_PATH = PROJECT_ROOT / "results" / "dataset_splits" / "cifake_split_seed42.csv"
+
 DEFAULT_SEED = 42
+IMAGE_SIZE = 224
+
+CNN_MEAN = (0.485, 0.456, 0.406)
+CNN_STD = (0.229, 0.224, 0.225)
+
+VIT_MEAN = (0.5, 0.5, 0.5)
+VIT_STD = (0.5, 0.5, 0.5)
 
 
-def build_transforms() -> tuple[transforms.Compose, transforms.Compose]:
-    """Create train and validation transforms suited for 32x32 CIFAKE images."""
-    train_transform = transforms.Compose(
-        [
-            transforms.RandomHorizontalFlip(p=0.5),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)),
-        ]
-    )
+def build_transforms(model_type: str = "cnn"):
+    """Build architecture-appropriate CIFAKE transformations."""
 
-    val_transform = transforms.Compose(
-        [
-            transforms.ToTensor(),
-            transforms.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)),
-        ]
-    )
+    model_type = model_type.lower()
 
-    return train_transform, val_transform
+    if model_type == "cnn":
+        mean, std = CNN_MEAN, CNN_STD
+    elif model_type == "vit":
+        mean, std = VIT_MEAN, VIT_STD
+    else:
+        raise ValueError("model_type must be 'cnn' or 'vit'.")
+
+    train_transform = transforms.Compose([
+        transforms.Resize(
+            (IMAGE_SIZE, IMAGE_SIZE),
+            interpolation=InterpolationMode.BICUBIC,
+        ),
+        transforms.RandomHorizontalFlip(p=0.5),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=mean, std=std),
+    ])
+
+    evaluation_transform = transforms.Compose([
+        transforms.Resize(
+            (IMAGE_SIZE, IMAGE_SIZE),
+            interpolation=InterpolationMode.BICUBIC,
+        ),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=mean, std=std),
+    ])
+
+    return train_transform, evaluation_transform
 
 
-def split_train_validation(image_paths: list[Path], val_fraction: float = 0.2, seed: int = DEFAULT_SEED) -> tuple[list[Path], list[Path]]:
-    """Randomly split the training set into train/validation while preserving reproducibility."""
-    if not 0 < val_fraction < 1:
-        raise ValueError("val_fraction must be between 0 and 1.")
+def load_manifest(
+    dataset_root: Path = DATASET_ROOT,
+    manifest_path: Path = MANIFEST_PATH,
+):
+    """Load and validate the fixed dataset split manifest."""
 
-    shuffled_paths = image_paths.copy()
-    random.Random(seed).shuffle(shuffled_paths)
+    if not manifest_path.exists():
+        raise FileNotFoundError(
+            f"Dataset manifest not found: {manifest_path}"
+        )
 
-    split_index = max(1, int(len(shuffled_paths) * (1 - val_fraction)))
-    train_paths = shuffled_paths[:split_index]
-    validation_paths = shuffled_paths[split_index:]
+    required_columns = {"path", "label", "split"}
+    records = []
 
-    return train_paths, validation_paths
+    with manifest_path.open("r", newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+
+        if not required_columns.issubset(reader.fieldnames or []):
+            raise ValueError("Manifest is missing required columns.")
+
+        for row in reader:
+            records.append(row)
+
+    if not records:
+        raise ValueError("Dataset manifest is empty.")
+
+    seen_paths = set()
+    split_paths = {"train": [], "validation": [], "test": []}
+
+    for row in records:
+        relative_path = Path(row["path"])
+
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise ValueError(f"Invalid manifest path: {row['path']}")
+
+        path = dataset_root / relative_path
+
+        if not path.is_file():
+            raise FileNotFoundError(f"Image not found: {path}")
+
+        if row["path"] in seen_paths:
+            raise ValueError(f"Duplicate manifest path: {row['path']}")
+
+        seen_paths.add(row["path"])
+
+        if row["split"] not in split_paths:
+            raise ValueError(f"Invalid split: {row['split']}")
+
+        try:
+            label = int(row["label"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid label: {row['label']}") from exc
+
+        if label not in (0, 1):
+            raise ValueError(f"Unexpected label: {label}")
+
+        expected_label = get_label_from_path(path)
+
+        if label != expected_label:
+            raise ValueError(
+                f"Label mismatch for {path}: "
+                f"manifest={label}, folder={expected_label}"
+            )
+
+        split_paths[row["split"]].append(path)
+
+    if any(not paths for paths in split_paths.values()):
+        raise ValueError("One or more dataset splits are empty.")
+
+    return split_paths
 
 
-def verify_class_distribution(train_paths: list[Path], val_paths: list[Path], test_paths: list[Path]) -> dict[str, dict[str, int]]:
-    """Display and verify that each split contains REAL and FAKE samples."""
-    train_counts = class_distribution(train_paths)
-    val_counts = class_distribution(val_paths)
-    test_counts = class_distribution(test_paths)
+def verify_class_distribution(
+    train_paths,
+    validation_paths,
+    test_paths,
+):
+    """Verify that all splits contain both REAL and FAKE images."""
 
-    print("Class distribution summary")
-    print(f"  Train: {train_counts}")
-    print(f"  Validation: {val_counts}")
-    print(f"  Test: {test_counts}")
+    distributions = {
+        "train": class_distribution(train_paths),
+        "validation": class_distribution(validation_paths),
+        "test": class_distribution(test_paths),
+    }
 
-    for name, counts in {"train": train_counts, "validation": val_counts, "test": test_counts}.items():
+    for split, counts in distributions.items():
+        print(f"{split.capitalize()}: {counts}")
+
         if counts["REAL"] == 0 or counts["FAKE"] == 0:
-            raise ValueError(f"{name.capitalize()} split is missing one or more classes.")
+            raise ValueError(f"{split} split is missing a class.")
 
-    return {"train": train_counts, "validation": val_counts, "test": test_counts}
+    return distributions
 
 
 def build_cifake_dataloaders(
     batch_size: int = 64,
-    val_fraction: float = 0.2,
     seed: int = DEFAULT_SEED,
     dataset_root: Path = DATASET_ROOT,
-) -> dict[str, DataLoader | CIFAKEDataset]:
-    """Create training, validation, and test loaders without touching the official test set."""
-    train_dir = dataset_root / "train"
-    test_dir = dataset_root / "test"
+    manifest_path: Path = MANIFEST_PATH,
+    model_type: str = "cnn",
+    num_workers: int = 2,
+):
+    """Create reproducible train, validation and test DataLoaders."""
 
-    if not train_dir.exists() or not test_dir.exists():
-        raise FileNotFoundError(
-            f"Dataset folders not found. Expected training data in: {train_dir} and testing data in: {test_dir}"
-        )
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
 
-    train_real = find_image_files(train_dir / "REAL")
-    train_fake = find_image_files(train_dir / "FAKE")
-    test_real = find_image_files(test_dir / "REAL")
-    test_fake = find_image_files(test_dir / "FAKE")
+    if num_workers < 0:
+        raise ValueError("num_workers cannot be negative.")
 
-    if not train_real or not train_fake:
-        raise FileNotFoundError("The training set is missing REAL or FAKE image folders.")
-    if not test_real or not test_fake:
-        raise FileNotFoundError("The official test set is missing REAL or FAKE image folders.")
+    split_paths = load_manifest(
+        dataset_root=dataset_root,
+        manifest_path=manifest_path,
+    )
 
-    all_train_paths = train_real + train_fake
-    train_paths, validation_paths = split_train_validation(all_train_paths, val_fraction=val_fraction, seed=seed)
-    test_paths = test_real + test_fake
+    train_paths = split_paths["train"]
+    validation_paths = split_paths["validation"]
+    test_paths = split_paths["test"]
 
-    train_counts = class_distribution(train_paths)
-    validation_counts = class_distribution(validation_paths)
-    test_counts = class_distribution(test_paths)
+    verify_class_distribution(
+        train_paths,
+        validation_paths,
+        test_paths,
+    )
 
-    if train_counts["REAL"] == 0 or train_counts["FAKE"] == 0:
-        raise ValueError("Training split contains only one class.")
-    if validation_counts["REAL"] == 0 or validation_counts["FAKE"] == 0:
-        raise ValueError("Validation split contains only one class.")
-    if test_counts["REAL"] == 0 or test_counts["FAKE"] == 0:
-        raise ValueError("Official test set contains only one class.")
+    train_transform, evaluation_transform = build_transforms(model_type)
 
-    train_transform, val_transform = build_transforms()
+    train_dataset = CIFAKEDataset(
+        train_paths,
+        transform=train_transform,
+    )
 
-    train_dataset = CIFAKEDataset(train_paths, transform=train_transform)
-    validation_dataset = CIFAKEDataset(validation_paths, transform=val_transform)
-    test_dataset = CIFAKEDataset(test_paths, transform=val_transform)
+    validation_dataset = CIFAKEDataset(
+        validation_paths,
+        transform=evaluation_transform,
+    )
+
+    test_dataset = CIFAKEDataset(
+        test_paths,
+        transform=evaluation_transform,
+    )
 
     generator = torch.Generator().manual_seed(seed)
 
+    common_args = {
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "pin_memory": torch.cuda.is_available(),
+    }
+
     train_loader = DataLoader(
         train_dataset,
-        batch_size=batch_size,
         shuffle=True,
-        num_workers=2,
         generator=generator,
-        pin_memory=torch.cuda.is_available(),
-    )
-    validation_loader = DataLoader(
-        validation_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=2,
-        pin_memory=torch.cuda.is_available(),
-    )
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=2,
-        pin_memory=torch.cuda.is_available(),
+        **common_args,
     )
 
-    verify_class_distribution(train_paths, validation_paths, test_paths)
+    validation_loader = DataLoader(
+        validation_dataset,
+        shuffle=False,
+        **common_args,
+    )
+
+    test_loader = DataLoader(
+        test_dataset,
+        shuffle=False,
+        **common_args,
+    )
+
+    print("\nDataLoader preparation completed.")
+    print(f"Model type: {model_type}")
+    print(f"Image size: {IMAGE_SIZE}x{IMAGE_SIZE}")
+    print(f"Batch size: {batch_size}")
 
     return {
         "train_loader": train_loader,
@@ -148,11 +249,3 @@ def build_cifake_dataloaders(
         "validation_dataset": validation_dataset,
         "test_dataset": test_dataset,
     }
-
-
-if __name__ == "__main__":
-    data = build_cifake_dataloaders(batch_size=64, val_fraction=0.2, seed=DEFAULT_SEED)
-    print("\nPrepared dataloaders successfully.")
-    print(f"Train batches: {len(data['train_loader'])}")
-    print(f"Validation batches: {len(data['validation_loader'])}")
-    print(f"Test batches: {len(data['test_loader'])}")
