@@ -27,28 +27,57 @@ def get_device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def make_grad_scaler(device: torch.device, use_amp: bool = True) -> torch.amp.GradScaler | None:
+    """Create a unified GradScaler if CUDA and AMP are enabled."""
+    if use_amp and device.type == "cuda":
+        return torch.amp.GradScaler("cuda")
+    return None
+
+
 def train_one_epoch(
     model: nn.Module,
     loader: DataLoader,
     criterion: nn.Module,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
+    scaler: torch.amp.GradScaler | None = None,
+    max_norm: float | None = None,
+    use_amp: bool = False,
 ) -> tuple[float, dict[str, float], np.ndarray]:
-    """Train the model for one epoch and return loss plus metrics."""
+    """Train the model for one epoch using AMP and gradient clipping safely."""
     model.train()
     running_loss = 0.0
     all_targets: list[int] = []
     all_predictions: list[int] = []
 
-    for inputs, targets in loader:
-        inputs = inputs.to(device)
-        targets = targets.to(device)
+    # Enable AMP only when use_amp is True, device is CUDA, and scaler is provided
+    amp_active = use_amp and (device.type == "cuda") and (scaler is not None)
 
-        optimizer.zero_grad()
-        logits = model(inputs)
-        loss = criterion(logits, targets)
-        loss.backward()
-        optimizer.step()
+    for inputs, targets in loader:
+        inputs = inputs.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True)
+
+        optimizer.zero_grad(set_to_none=True)
+
+        # Autocast context bound to the active device type
+        with torch.amp.autocast(device_type=device.type, enabled=amp_active, dtype=torch.float16):
+            logits = model(inputs)
+            # Ensure loss computation happens in full float32 precision for numerical stability
+            loss = criterion(logits.float(), targets)
+
+        if amp_active and scaler is not None:
+            scaler.scale(loss).backward()
+            # MUST unscale gradients before clipping
+            scaler.unscale_(optimizer)
+            if max_norm is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            if max_norm is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+            optimizer.step()
 
         running_loss += loss.item() * inputs.size(0)
 
@@ -66,6 +95,7 @@ def evaluate_one_epoch(
     loader: DataLoader,
     criterion: nn.Module,
     device: torch.device,
+    use_amp: bool = False,
 ) -> tuple[float, dict[str, float], np.ndarray]:
     """Run one validation or test evaluation pass without updating weights."""
     model.eval()
@@ -73,13 +103,17 @@ def evaluate_one_epoch(
     all_targets: list[int] = []
     all_predictions: list[int] = []
 
+    amp_active = use_amp and (device.type == "cuda")
+
     with torch.no_grad():
         for inputs, targets in loader:
-            inputs = inputs.to(device)
-            targets = targets.to(device)
+            inputs = inputs.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
 
-            logits = model(inputs)
-            loss = criterion(logits, targets)
+            with torch.amp.autocast(device_type=device.type, enabled=amp_active, dtype=torch.float16):
+                logits = model(inputs)
+                loss = criterion(logits.float(), targets)
+
             running_loss += loss.item() * inputs.size(0)
 
             predictions = logits.argmax(dim=1).detach().cpu().tolist()
@@ -97,7 +131,7 @@ def save_checkpoint(
     epoch: int,
     metrics: dict[str, Any],
     checkpoint_path: str | Path,
-) -> None:
+) -> None: 
     """Save a model checkpoint including weights and training metadata."""
     checkpoint_path = Path(checkpoint_path)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
